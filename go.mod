@@ -5,7 +5,7 @@ go 1.27
 toolchain go1.27.3
 
 require (
-	github.com/git-pkgs/purl v0.2.1
+	github.com/git-pkgs/purl v0.3.0
 	github.com/git-pkgs/vers v0.7.2
 	github.com/pandatix/go-cvss v0.6.4
 	modernc.org/sqlite v1.63.0
