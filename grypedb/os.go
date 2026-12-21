@@ -12,7 +12,7 @@ import (
 
 // osPackageTypes are the PURL types whose advisories the v6 DB records per
 // operating system release, through affected_package_handles.operating_system_id.
-var osPackageTypes = map[string]bool{"apk": true, "deb": true, "rpm": true}
+var osPackageTypes = map[string]bool{"alpm": true, "apk": true, "deb": true, "rpm": true}
 
 // osSpecifier mirrors grype's OSSpecifier.
 type osSpecifier struct {

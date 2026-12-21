@@ -102,6 +102,11 @@ func (t term) matches(version, scheme string) bool {
 		// version below every prefixed one.
 		version = strings.TrimPrefix(version, "v")
 		bound = strings.TrimPrefix(bound, "v")
+	case "bitnami":
+		// Like grype, compare without the revision or prerelease: a revision
+		// rebuilds the same upstream source.
+		version, _, _ = strings.Cut(version, "-")
+		bound, _, _ = strings.Cut(bound, "-")
 	}
 	c := vers.CompareWithScheme(version, bound, scheme)
 	switch t.op {

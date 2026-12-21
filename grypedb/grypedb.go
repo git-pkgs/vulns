@@ -313,7 +313,8 @@ func (s *Source) Query(ctx context.Context, p *purl.PURL) ([]vulns.Vulnerability
 	`
 	pkgName := p.FullName()
 	// OS packages are stored under their bare name; the namespace is the distribution.
-	if osPackageTypes[p.Type] {
+	// A cpan namespace is the author, which the DB doesn't record.
+	if osPackageTypes[p.Type] || p.Type == "cpan" {
 		pkgName = p.Name
 	}
 	args := []any{ecosystem, pkgName}
@@ -546,6 +547,16 @@ func purlTypeToGrypeEcosystem(purlType string) string {
 		return "hex"
 	case "pub":
 		return "dart-pub"
+	case "swift":
+		return "swift"
+	case "githubactions":
+		return "github-action"
+	case "bitnami":
+		return "bitnami"
+	case "cpan":
+		return "cpan"
+	case "alpm":
+		return "alpm"
 	case "apk":
 		return "apk"
 	case "deb":
