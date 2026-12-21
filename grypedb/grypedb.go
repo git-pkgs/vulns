@@ -296,16 +296,18 @@ func (s *Source) Query(ctx context.Context, p *purl.PURL) ([]vulns.Vulnerability
 		return nil, nil
 	}
 
-	// Query affected_package_handles joined with packages
 	query := `
-		SELECT DISTINCT
+		SELECT
 			vh.name,
 			vh.blob_id,
 			vh.published_date,
-			vh.modified_date
+			vh.modified_date,
+			aph.blob_id,
+			ab.value
 		FROM affected_package_handles aph
 		JOIN packages pkg ON aph.package_id = pkg.id
 		JOIN vulnerability_handles vh ON aph.vulnerability_id = vh.id
+		LEFT JOIN blobs ab ON ab.id = aph.blob_id
 		WHERE pkg.ecosystem = ? COLLATE NOCASE
 		AND pkg.name = ? COLLATE NOCASE
 	`
@@ -332,55 +334,26 @@ func (s *Source) Query(ctx context.Context, p *purl.PURL) ([]vulns.Vulnerability
 		}
 	}
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	query += " ORDER BY vh.name, vh.blob_id, aph.id"
+
+	matches, err := s.matchHandles(ctx, query, args, p)
 	if err != nil {
-		return nil, fmt.Errorf("querying database: %w", err)
+		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
 
 	var results []vulns.Vulnerability
-	for rows.Next() {
-		var name string
-		var blobID int64
-		var publishedDate, modifiedDate sql.NullTime
-
-		if err := rows.Scan(&name, &blobID, &publishedDate, &modifiedDate); err != nil {
-			return nil, fmt.Errorf("scanning row: %w", err)
-		}
-
+	for _, m := range matches {
 		v := vulns.Vulnerability{
-			ID: name,
+			ID: m.name,
 		}
-		if publishedDate.Valid {
-			v.Published = publishedDate.Time
+		if m.published.Valid {
+			v.Published = m.published.Time
 		}
-		if modifiedDate.Valid {
-			v.Modified = modifiedDate.Time
+		if m.modified.Valid {
+			v.Modified = m.modified.Time
 		}
 
-		// Fetch blob for additional details
-		blob, err := s.getBlob(ctx, blobID)
-		if err == nil && blob != nil {
-			if blob.Summary != "" {
-				v.Summary = blob.Summary
-			}
-			if blob.Detail != "" {
-				v.Details = blob.Detail
-			}
-			v.Aliases = blob.Aliases
-			for _, ref := range blob.References {
-				v.References = append(v.References, vulns.Reference{
-					Type: "WEB",
-					URL:  ref.URL,
-				})
-			}
-			for _, sev := range blob.Severities {
-				v.Severity = append(v.Severity, vulns.Severity{
-					Type:  sev.Scheme,
-					Score: sev.Value,
-				})
-			}
-		}
+		s.addDetails(ctx, &v, m.blobID)
 
 		// Add affected package info
 		affected := vulns.Affected{
@@ -390,12 +363,75 @@ func (s *Source) Query(ctx context.Context, p *purl.PURL) ([]vulns.Vulnerability
 				PURL:      p.String(),
 			},
 		}
+		for _, pkg := range m.packages {
+			pkg.addTo(&affected)
+		}
 		v.Affected = append(v.Affected, affected)
 
 		results = append(results, v)
 	}
 
-	return results, rows.Err()
+	return results, nil
+}
+
+// handleMatch is one advisory with the affected-package rows linking it to the
+// queried package.
+type handleMatch struct {
+	name                string
+	blobID              int64
+	published, modified sql.NullTime
+	packages            []affectedPackage
+	affected            bool
+}
+
+// matchHandles runs query, which must be ordered by advisory name and blob, and returns the
+// advisories with at least one row affecting the PURL's version.
+func (s *Source) matchHandles(ctx context.Context, query string, args []any, p *purl.PURL) ([]*handleMatch, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("querying database: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var all []*handleMatch
+	var cur *handleMatch
+	seen := map[int64]bool{}
+	for rows.Next() {
+		var m handleMatch
+		var pkgBlobID sql.NullInt64
+		var pkgBlob sql.NullString
+		if err := rows.Scan(&m.name, &m.blobID, &m.published, &m.modified, &pkgBlobID, &pkgBlob); err != nil {
+			return nil, fmt.Errorf("scanning row: %w", err)
+		}
+		// Providers can each have a handle for the same advisory and blob.
+		if cur == nil || m.name != cur.name || m.blobID != cur.blobID {
+			cur = &m
+			all = append(all, cur)
+			clear(seen)
+		}
+		// The same blob is linked once per operating system release.
+		if pkgBlobID.Valid && seen[pkgBlobID.Int64] {
+			continue
+		}
+		seen[pkgBlobID.Int64] = true
+
+		pkg := parseAffectedPackage(pkgBlob.String)
+		cur.packages = append(cur.packages, pkg)
+		if pkg.affects(p.Version, p.Type) {
+			cur.affected = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	matched := all[:0]
+	for _, m := range all {
+		if m.affected {
+			matched = append(matched, m)
+		}
+	}
+	return matched, nil
 }
 
 // QueryBatch queries multiple packages.
@@ -441,31 +477,37 @@ func (s *Source) Get(ctx context.Context, id string) (*vulns.Vulnerability, erro
 		v.Modified = modifiedDate.Time
 	}
 
-	// Fetch blob for additional details
-	blob, err := s.getBlob(ctx, blobID)
-	if err == nil && blob != nil {
-		if blob.Summary != "" {
-			v.Summary = blob.Summary
-		}
-		if blob.Detail != "" {
-			v.Details = blob.Detail
-		}
-		v.Aliases = blob.Aliases
-		for _, ref := range blob.References {
-			v.References = append(v.References, vulns.Reference{
-				Type: "WEB",
-				URL:  ref.URL,
-			})
-		}
-		for _, sev := range blob.Severities {
-			v.Severity = append(v.Severity, vulns.Severity{
-				Type:  sev.Scheme,
-				Score: sev.Value,
-			})
-		}
-	}
+	s.addDetails(ctx, v, blobID)
 
 	return v, nil
+}
+
+// addDetails fills in the advisory's blob fields, leaving them empty when the
+// blob can't be read.
+func (s *Source) addDetails(ctx context.Context, v *vulns.Vulnerability, blobID int64) {
+	blob, err := s.getBlob(ctx, blobID)
+	if err != nil || blob == nil {
+		return
+	}
+	if blob.Summary != "" {
+		v.Summary = blob.Summary
+	}
+	if blob.Detail != "" {
+		v.Details = blob.Detail
+	}
+	v.Aliases = blob.Aliases
+	for _, ref := range blob.References {
+		v.References = append(v.References, vulns.Reference{
+			Type: "WEB",
+			URL:  ref.URL,
+		})
+	}
+	for _, sev := range blob.Severities {
+		v.Severity = append(v.Severity, vulns.Severity{
+			Type:  sev.Scheme,
+			Score: sev.Value,
+		})
+	}
 }
 
 func (s *Source) getBlob(ctx context.Context, id int64) (*vulnerabilityBlob, error) {
