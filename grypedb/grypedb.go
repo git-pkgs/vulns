@@ -3,7 +3,7 @@
 package grypedb
 
 import (
-	"compress/gzip"
+	"archive/tar"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -12,22 +12,34 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/git-pkgs/purl"
 	"github.com/git-pkgs/vulns"
+	"github.com/klauspost/compress/zstd"
 
 	_ "modernc.org/sqlite"
 )
 
 const (
-	// LatestDBURL is the URL to fetch the latest database listing
-	LatestDBURL = "https://grype.anchore.io/databases/v6/listing.json"
+	// LatestDBURL is the URL of the document describing the latest database archive.
+	LatestDBURL = "https://grype.anchore.io/databases/v6/latest.json"
 
+	// DefaultTimeout bounds the request for LatestDBURL.
 	DefaultTimeout = 60 * time.Second
+
+	// The archive is a few hundred megabytes, so it gets a longer limit.
+	archiveTimeout = 30 * time.Minute
+
+	dbFileName = "vulnerability.db"
+
+	// The v6 database is over 3 GB unpacked.
+	maxDBSize = 16 << 30
 )
 
 // Source implements vulns.Source using a local Grype database.
@@ -60,9 +72,7 @@ func WithAutoDownload() Option {
 // If dbPath points to a file, it uses that file directly.
 // With WithAutoDownload(), downloads the database if missing.
 func New(dbPath string, opts ...Option) (*Source, error) {
-	s := &Source{
-		httpClient: &http.Client{Timeout: DefaultTimeout},
-	}
+	s := &Source{}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -89,7 +99,7 @@ func New(dbPath string, opts ...Option) (*Source, error) {
 			return nil, fmt.Errorf("database not found at %s (use WithAutoDownload to fetch automatically)", dbPath)
 		}
 		// Download the database
-		downloadedPath, err := Download(context.Background(), s.dbDir)
+		downloadedPath, err := downloadFrom(context.Background(), s.httpClient, LatestDBURL, s.dbDir)
 		if err != nil {
 			return nil, fmt.Errorf("downloading database: %w", err)
 		}
@@ -121,47 +131,38 @@ func New(dbPath string, opts ...Option) (*Source, error) {
 // Download downloads the latest Grype database to the specified directory.
 // Returns the path to the downloaded database file.
 func Download(ctx context.Context, destDir string) (string, error) {
-	return downloadFrom(ctx, LatestDBURL, destDir)
+	return downloadFrom(ctx, nil, LatestDBURL, destDir)
 }
 
-func downloadFrom(ctx context.Context, listingURL, destDir string) (string, error) {
-	client := &http.Client{Timeout: DefaultTimeout}
+func downloadFrom(ctx context.Context, client *http.Client, latestURL, destDir string) (string, error) {
+	if client == nil {
+		client = &http.Client{}
+	}
+	// A deadline on the context also covers a caller's client that has no timeout.
+	ctx, cancel := context.WithTimeout(ctx, archiveTimeout)
+	defer cancel()
 
-	// Fetch listing to get latest database URL
-	req, err := http.NewRequestWithContext(ctx, "GET", listingURL, nil)
+	latest, err := fetchLatest(ctx, client, latestURL)
 	if err != nil {
-		return "", fmt.Errorf("creating listing request: %w", err)
+		return "", err
+	}
+	if latest.Path == "" || latest.Checksum == "" {
+		return "", fmt.Errorf("latest database document has no path or checksum")
 	}
 
-	resp, err := client.Do(req)
+	// The path is relative to the document, and has colons in its timestamp.
+	base, err := url.Parse(latestURL)
 	if err != nil {
-		return "", fmt.Errorf("fetching listing: %w", err)
+		return "", fmt.Errorf("parsing latest database URL: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	archiveURL := base.ResolveReference(&url.URL{Path: latest.Path})
 
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("listing request failed with status %d", resp.StatusCode)
-	}
-
-	var listing dbListing
-	if err := json.NewDecoder(resp.Body).Decode(&listing); err != nil {
-		return "", fmt.Errorf("decoding listing: %w", err)
-	}
-
-	if len(listing.Available) == 0 {
-		return "", fmt.Errorf("no databases available in listing")
-	}
-
-	// Get the most recent database
-	latest := listing.Available[0]
-
-	// Download the database archive
-	req, err = http.NewRequestWithContext(ctx, "GET", latest.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", archiveURL.String(), nil)
 	if err != nil {
 		return "", fmt.Errorf("creating download request: %w", err)
 	}
 
-	resp, err = client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("downloading database: %w", err)
 	}
@@ -171,48 +172,108 @@ func downloadFrom(ctx context.Context, listingURL, destDir string) (string, erro
 		return "", fmt.Errorf("download failed with status %d", resp.StatusCode)
 	}
 
-	// Create destination directory
 	const dirPerm = 0755
 	if err := os.MkdirAll(destDir, dirPerm); err != nil {
 		return "", fmt.Errorf("creating destination directory: %w", err)
 	}
 
-	dbPath := filepath.Join(destDir, "vulnerability.db")
-	outFile, err := os.Create(dbPath)
+	// Unpack beside the destination so a failed download leaves any existing database alone.
+	tmp, err := os.CreateTemp(destDir, dbFileName+".*")
 	if err != nil {
 		return "", fmt.Errorf("creating output file: %w", err)
 	}
-	defer func() { _ = outFile.Close() }()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+	}()
 
-	// Hash the compressed download to verify against the listing checksum
 	hasher := sha256.New()
 	body := io.TeeReader(resp.Body, hasher)
 
-	// Decompress if gzipped, with a 2 GB cap on decompressed output
-	const maxDecompressedSize = 2 << 30
-	reader := body
-	if strings.HasSuffix(latest.URL, ".gz") {
-		gzReader, err := gzip.NewReader(body)
-		if err != nil {
-			return "", fmt.Errorf("creating gzip reader: %w", err)
-		}
-		defer func() { _ = gzReader.Close() }()
-		reader = io.LimitReader(gzReader, maxDecompressedSize)
+	if err := extractDB(body, tmp); err != nil {
+		return "", err
+	}
+	// The checksum covers the whole archive, not only the bytes the tar reader consumed.
+	if _, err := io.Copy(io.Discard, io.LimitReader(body, maxDBSize)); err != nil {
+		return "", fmt.Errorf("downloading database: %w", err)
 	}
 
-	if _, err := io.Copy(outFile, reader); err != nil {
+	got := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
+	if got != latest.Checksum {
+		return "", fmt.Errorf("checksum mismatch: got %s, want %s", got, latest.Checksum)
+	}
+
+	const filePerm = 0644
+	if err := tmp.Chmod(filePerm); err != nil {
+		return "", fmt.Errorf("writing database: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("writing database: %w", err)
+	}
+	dbPath := filepath.Join(destDir, dbFileName)
+	if err := os.Rename(tmp.Name(), dbPath); err != nil {
 		return "", fmt.Errorf("writing database: %w", err)
 	}
 
-	if latest.Checksum != "" {
-		got := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
-		if got != latest.Checksum {
-			_ = os.Remove(dbPath)
-			return "", fmt.Errorf("checksum mismatch: got %s, want %s", got, latest.Checksum)
-		}
+	return dbPath, nil
+}
+
+func fetchLatest(ctx context.Context, client *http.Client, latestURL string) (*latestDB, error) {
+	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, "GET", latestURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating latest database request: %w", err)
 	}
 
-	return dbPath, nil
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetching latest database document: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("latest database request failed with status %d", resp.StatusCode)
+	}
+
+	const maxDocumentSize = 1 << 20
+	var latest latestDB
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxDocumentSize)).Decode(&latest); err != nil {
+		return nil, fmt.Errorf("decoding latest database document: %w", err)
+	}
+	return &latest, nil
+}
+
+// extractDB writes the database file from a .tar.zst archive to w. Entry names
+// are only compared, never used as paths.
+func extractDB(archive io.Reader, w io.Writer) error {
+	zr, err := zstd.NewReader(archive)
+	if err != nil {
+		return fmt.Errorf("creating zstd reader: %w", err)
+	}
+	defer zr.Close()
+
+	tr := tar.NewReader(zr)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return fmt.Errorf("%s not found in archive", dbFileName)
+		}
+		if err != nil {
+			return fmt.Errorf("reading archive: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg || path.Base(hdr.Name) != dbFileName {
+			continue
+		}
+		if hdr.Size > maxDBSize {
+			return fmt.Errorf("%s is %d bytes, over the %d byte limit", dbFileName, hdr.Size, int64(maxDBSize))
+		}
+		if _, err := io.Copy(w, tr); err != nil {
+			return fmt.Errorf("writing database: %w", err)
+		}
+		return nil
+	}
 }
 
 // Name returns "grype".
@@ -456,15 +517,9 @@ func purlTypeToGrypeEcosystem(purlType string) string {
 
 // Database types
 
-type dbListing struct {
-	Available []dbEntry `json:"available"`
-}
-
-type dbEntry struct {
-	Built    time.Time `json:"built"`
-	Version  int       `json:"version"`
-	URL      string    `json:"url"`
-	Checksum string    `json:"checksum"`
+type latestDB struct {
+	Path     string `json:"path"`
+	Checksum string `json:"checksum"`
 }
 
 type vulnerabilityBlob struct {
