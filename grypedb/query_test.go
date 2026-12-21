@@ -36,7 +36,17 @@ func newFixtureDB(t *testing.T) string {
 			codename TEXT, channel TEXT, replacement TEXT, replacement_major_version TEXT,
 			replacement_minor_version TEXT, replacement_label_version TEXT, replacement_channel TEXT,
 			rolling NUMERIC, applicable_client_db_schemas TEXT)`,
-		`INSERT INTO packages VALUES (1, 'deb', 'openssl'), (2, 'rpm', 'openssl')`,
+		`INSERT INTO packages VALUES (1, 'deb', 'openssl'), (2, 'rpm', 'openssl'),
+			(3, 'go-module', 'github.com/example/mod'),
+			(4, 'rust-crate', 'example'),
+			(5, 'java-archive', 'org.example:example'),
+			(6, 'php-composer', 'example/example'),
+			(7, 'gem', 'example'),
+			(8, 'hex', 'example'),
+			(9, 'dart-pub', 'example'),
+			(10, 'npm', 'example'),
+			(11, 'python', 'example'),
+			(12, 'dotnet', 'example')`,
 		`INSERT INTO operating_systems VALUES
 			(1, 'debian', 'debian', '12', '', '', 'bookworm', ''),
 			(2, 'debian', 'debian', '11', '', '', 'bullseye', ''),
@@ -45,9 +55,14 @@ func newFixtureDB(t *testing.T) string {
 			(5, 'redhat', 'rhel', '9', '0', '', '', 'eus')`,
 		`INSERT INTO vulnerability_handles (id, name, blob_id) VALUES
 			(1, 'DEBIAN-12-ONLY', 1), (2, 'DEBIAN-11-ONLY', 2), (3, 'UBUNTU-22.04-ONLY', 3),
-			(4, 'RHEL-9', 4), (5, 'RHEL-9.0-EUS', 5)`,
+			(4, 'RHEL-9', 4), (5, 'RHEL-9.0-EUS', 5),
+			(6, 'GO-VULN', 6), (7, 'CARGO-VULN', 7), (8, 'MAVEN-VULN', 8), (9, 'COMPOSER-VULN', 9),
+			(10, 'GEM-VULN', 10), (11, 'HEX-VULN', 11), (12, 'PUB-VULN', 12), (13, 'NPM-VULN', 13),
+			(14, 'PYPI-VULN', 14), (15, 'NUGET-VULN', 15)`,
 		`INSERT INTO affected_package_handles (vulnerability_id, operating_system_id, package_id, blob_id) VALUES
-			(1, 1, 1, 1), (2, 2, 1, 2), (3, 3, 1, 3), (4, 4, 2, 4), (5, 5, 2, 5)`,
+			(1, 1, 1, 1), (2, 2, 1, 2), (3, 3, 1, 3), (4, 4, 2, 4), (5, 5, 2, 5),
+			(6, NULL, 3, 6), (7, NULL, 4, 7), (8, NULL, 5, 8), (9, NULL, 6, 9), (10, NULL, 7, 10),
+			(11, NULL, 8, 11), (12, NULL, 9, 12), (13, NULL, 10, 13), (14, NULL, 11, 14), (15, NULL, 12, 15)`,
 		`INSERT INTO operating_system_specifier_overrides (alias, version, version_pattern, codename, replacement,
 			rolling, applicable_client_db_schemas) VALUES
 			('rocky', '', '', '', 'rhel', 0, ''),
@@ -110,54 +125,8 @@ func TestQueryFiltersOSPackagesByDistro(t *testing.T) {
 	}
 }
 
-// newLanguageFixtureDB writes a minimal v6 database with one language package
-// per ecosystem, stored under the Syft package type names Grype uses.
-func newLanguageFixtureDB(t *testing.T) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "vulnerability.db")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = db.Close() }()
-
-	for _, stmt := range []string{
-		`CREATE TABLE db_metadata (model INTEGER)`,
-		`INSERT INTO db_metadata VALUES (6)`,
-		`CREATE TABLE blobs (id INTEGER PRIMARY KEY, value TEXT)`,
-		`CREATE TABLE packages (id INTEGER PRIMARY KEY, ecosystem TEXT, name TEXT)`,
-		`CREATE TABLE vulnerability_handles (id INTEGER PRIMARY KEY, name TEXT, blob_id INTEGER,
-			published_date DATETIME, modified_date DATETIME)`,
-		`CREATE TABLE affected_package_handles (id INTEGER PRIMARY KEY, vulnerability_id INTEGER,
-			operating_system_id INTEGER, package_id INTEGER, blob_id INTEGER)`,
-		`INSERT INTO packages VALUES
-			(1, 'go-module', 'github.com/example/mod'),
-			(2, 'rust-crate', 'example'),
-			(3, 'java-archive', 'org.example:example'),
-			(4, 'php-composer', 'example/example'),
-			(5, 'gem', 'example'),
-			(6, 'hex', 'example'),
-			(7, 'dart-pub', 'example'),
-			(8, 'npm', 'example'),
-			(9, 'python', 'example'),
-			(10, 'dotnet', 'example')`,
-		`INSERT INTO vulnerability_handles (id, name, blob_id) VALUES
-			(1, 'GO-VULN', 1), (2, 'CARGO-VULN', 2), (3, 'MAVEN-VULN', 3), (4, 'COMPOSER-VULN', 4),
-			(5, 'GEM-VULN', 5), (6, 'HEX-VULN', 6), (7, 'PUB-VULN', 7), (8, 'NPM-VULN', 8),
-			(9, 'PYPI-VULN', 9), (10, 'NUGET-VULN', 10)`,
-		`INSERT INTO affected_package_handles (vulnerability_id, package_id, blob_id) VALUES
-			(1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (5, 5, 5),
-			(6, 6, 6), (7, 7, 7), (8, 8, 8), (9, 9, 9), (10, 10, 10)`,
-	} {
-		if _, err := db.Exec(stmt); err != nil {
-			t.Fatalf("%s: %v", stmt, err)
-		}
-	}
-	return path
-}
-
-func TestQueryMatchesLanguageEcosystems(t *testing.T) {
-	s, err := New(newLanguageFixtureDB(t))
+func TestQueryMatchesEcosystems(t *testing.T) {
+	s, err := New(newFixtureDB(t))
 	if err != nil {
 		t.Fatal(err)
 	}
