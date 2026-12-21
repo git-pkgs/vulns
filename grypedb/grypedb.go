@@ -428,21 +428,21 @@ func purlTypeToGrypeEcosystem(purlType string) string {
 	case "pypi":
 		return "python"
 	case "gem":
-		return "ruby"
+		return "gem"
 	case "cargo":
-		return "rust"
+		return "rust-crate"
 	case "golang":
-		return "go"
+		return "go-module"
 	case "maven":
-		return "java"
+		return "java-archive"
 	case "nuget":
 		return "dotnet"
 	case "composer":
-		return "php"
+		return "php-composer"
 	case "hex":
-		return "erlang"
+		return "hex"
 	case "pub":
-		return "dart"
+		return "dart-pub"
 	case "apk":
 		return "apk"
 	case "deb":
