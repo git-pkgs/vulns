@@ -3,7 +3,7 @@
 package grypedb
 
 import (
-	"compress/gzip"
+	"archive/tar"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -12,22 +12,34 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/git-pkgs/purl"
 	"github.com/git-pkgs/vulns"
+	"github.com/klauspost/compress/zstd"
 
 	_ "modernc.org/sqlite"
 )
 
 const (
-	// LatestDBURL is the URL to fetch the latest database listing
-	LatestDBURL = "https://grype.anchore.io/databases/v6/listing.json"
+	// LatestDBURL is the URL of the document describing the latest database archive.
+	LatestDBURL = "https://grype.anchore.io/databases/v6/latest.json"
 
+	// DefaultTimeout bounds the request for LatestDBURL.
 	DefaultTimeout = 60 * time.Second
+
+	// The archive is a few hundred megabytes, so it gets a longer limit.
+	archiveTimeout = 30 * time.Minute
+
+	dbFileName = "vulnerability.db"
+
+	// The v6 database is over 3 GB unpacked.
+	maxDBSize = 16 << 30
 )
 
 // Source implements vulns.Source using a local Grype database.
@@ -60,9 +72,7 @@ func WithAutoDownload() Option {
 // If dbPath points to a file, it uses that file directly.
 // With WithAutoDownload(), downloads the database if missing.
 func New(dbPath string, opts ...Option) (*Source, error) {
-	s := &Source{
-		httpClient: &http.Client{Timeout: DefaultTimeout},
-	}
+	s := &Source{}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -89,7 +99,7 @@ func New(dbPath string, opts ...Option) (*Source, error) {
 			return nil, fmt.Errorf("database not found at %s (use WithAutoDownload to fetch automatically)", dbPath)
 		}
 		// Download the database
-		downloadedPath, err := Download(context.Background(), s.dbDir)
+		downloadedPath, err := downloadFrom(context.Background(), s.httpClient, LatestDBURL, s.dbDir)
 		if err != nil {
 			return nil, fmt.Errorf("downloading database: %w", err)
 		}
@@ -121,47 +131,38 @@ func New(dbPath string, opts ...Option) (*Source, error) {
 // Download downloads the latest Grype database to the specified directory.
 // Returns the path to the downloaded database file.
 func Download(ctx context.Context, destDir string) (string, error) {
-	return downloadFrom(ctx, LatestDBURL, destDir)
+	return downloadFrom(ctx, nil, LatestDBURL, destDir)
 }
 
-func downloadFrom(ctx context.Context, listingURL, destDir string) (string, error) {
-	client := &http.Client{Timeout: DefaultTimeout}
+func downloadFrom(ctx context.Context, client *http.Client, latestURL, destDir string) (string, error) {
+	if client == nil {
+		client = &http.Client{}
+	}
+	// A deadline on the context also covers a caller's client that has no timeout.
+	ctx, cancel := context.WithTimeout(ctx, archiveTimeout)
+	defer cancel()
 
-	// Fetch listing to get latest database URL
-	req, err := http.NewRequestWithContext(ctx, "GET", listingURL, nil)
+	latest, err := fetchLatest(ctx, client, latestURL)
 	if err != nil {
-		return "", fmt.Errorf("creating listing request: %w", err)
+		return "", err
+	}
+	if latest.Path == "" || latest.Checksum == "" {
+		return "", fmt.Errorf("latest database document has no path or checksum")
 	}
 
-	resp, err := client.Do(req)
+	// The path is relative to the document, and has colons in its timestamp.
+	base, err := url.Parse(latestURL)
 	if err != nil {
-		return "", fmt.Errorf("fetching listing: %w", err)
+		return "", fmt.Errorf("parsing latest database URL: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	archiveURL := base.ResolveReference(&url.URL{Path: latest.Path})
 
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("listing request failed with status %d", resp.StatusCode)
-	}
-
-	var listing dbListing
-	if err := json.NewDecoder(resp.Body).Decode(&listing); err != nil {
-		return "", fmt.Errorf("decoding listing: %w", err)
-	}
-
-	if len(listing.Available) == 0 {
-		return "", fmt.Errorf("no databases available in listing")
-	}
-
-	// Get the most recent database
-	latest := listing.Available[0]
-
-	// Download the database archive
-	req, err = http.NewRequestWithContext(ctx, "GET", latest.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", archiveURL.String(), nil)
 	if err != nil {
 		return "", fmt.Errorf("creating download request: %w", err)
 	}
 
-	resp, err = client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("downloading database: %w", err)
 	}
@@ -171,48 +172,108 @@ func downloadFrom(ctx context.Context, listingURL, destDir string) (string, erro
 		return "", fmt.Errorf("download failed with status %d", resp.StatusCode)
 	}
 
-	// Create destination directory
 	const dirPerm = 0755
 	if err := os.MkdirAll(destDir, dirPerm); err != nil {
 		return "", fmt.Errorf("creating destination directory: %w", err)
 	}
 
-	dbPath := filepath.Join(destDir, "vulnerability.db")
-	outFile, err := os.Create(dbPath)
+	// Unpack beside the destination so a failed download leaves any existing database alone.
+	tmp, err := os.CreateTemp(destDir, dbFileName+".*")
 	if err != nil {
 		return "", fmt.Errorf("creating output file: %w", err)
 	}
-	defer func() { _ = outFile.Close() }()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+	}()
 
-	// Hash the compressed download to verify against the listing checksum
 	hasher := sha256.New()
 	body := io.TeeReader(resp.Body, hasher)
 
-	// Decompress if gzipped, with a 2 GB cap on decompressed output
-	const maxDecompressedSize = 2 << 30
-	reader := body
-	if strings.HasSuffix(latest.URL, ".gz") {
-		gzReader, err := gzip.NewReader(body)
-		if err != nil {
-			return "", fmt.Errorf("creating gzip reader: %w", err)
-		}
-		defer func() { _ = gzReader.Close() }()
-		reader = io.LimitReader(gzReader, maxDecompressedSize)
+	if err := extractDB(body, tmp); err != nil {
+		return "", err
+	}
+	// The checksum covers the whole archive, not only the bytes the tar reader consumed.
+	if _, err := io.Copy(io.Discard, io.LimitReader(body, maxDBSize)); err != nil {
+		return "", fmt.Errorf("downloading database: %w", err)
 	}
 
-	if _, err := io.Copy(outFile, reader); err != nil {
+	got := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
+	if got != latest.Checksum {
+		return "", fmt.Errorf("checksum mismatch: got %s, want %s", got, latest.Checksum)
+	}
+
+	const filePerm = 0644
+	if err := tmp.Chmod(filePerm); err != nil {
+		return "", fmt.Errorf("writing database: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("writing database: %w", err)
+	}
+	dbPath := filepath.Join(destDir, dbFileName)
+	if err := os.Rename(tmp.Name(), dbPath); err != nil {
 		return "", fmt.Errorf("writing database: %w", err)
 	}
 
-	if latest.Checksum != "" {
-		got := "sha256:" + hex.EncodeToString(hasher.Sum(nil))
-		if got != latest.Checksum {
-			_ = os.Remove(dbPath)
-			return "", fmt.Errorf("checksum mismatch: got %s, want %s", got, latest.Checksum)
-		}
+	return dbPath, nil
+}
+
+func fetchLatest(ctx context.Context, client *http.Client, latestURL string) (*latestDB, error) {
+	ctx, cancel := context.WithTimeout(ctx, DefaultTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, "GET", latestURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating latest database request: %w", err)
 	}
 
-	return dbPath, nil
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetching latest database document: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("latest database request failed with status %d", resp.StatusCode)
+	}
+
+	const maxDocumentSize = 1 << 20
+	var latest latestDB
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxDocumentSize)).Decode(&latest); err != nil {
+		return nil, fmt.Errorf("decoding latest database document: %w", err)
+	}
+	return &latest, nil
+}
+
+// extractDB writes the database file from a .tar.zst archive to w. Entry names
+// are only compared, never used as paths.
+func extractDB(archive io.Reader, w io.Writer) error {
+	zr, err := zstd.NewReader(archive)
+	if err != nil {
+		return fmt.Errorf("creating zstd reader: %w", err)
+	}
+	defer zr.Close()
+
+	tr := tar.NewReader(zr)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return fmt.Errorf("%s not found in archive", dbFileName)
+		}
+		if err != nil {
+			return fmt.Errorf("reading archive: %w", err)
+		}
+		if hdr.Typeflag != tar.TypeReg || path.Base(hdr.Name) != dbFileName {
+			continue
+		}
+		if hdr.Size > maxDBSize {
+			return fmt.Errorf("%s is %d bytes, over the %d byte limit", dbFileName, hdr.Size, int64(maxDBSize))
+		}
+		if _, err := io.Copy(w, tr); err != nil {
+			return fmt.Errorf("writing database: %w", err)
+		}
+		return nil
+	}
 }
 
 // Name returns "grype".
@@ -235,22 +296,25 @@ func (s *Source) Query(ctx context.Context, p *purl.PURL) ([]vulns.Vulnerability
 		return nil, nil
 	}
 
-	// Query affected_package_handles joined with packages
 	query := `
-		SELECT DISTINCT
+		SELECT
 			vh.name,
 			vh.blob_id,
 			vh.published_date,
-			vh.modified_date
+			vh.modified_date,
+			aph.blob_id,
+			ab.value
 		FROM affected_package_handles aph
 		JOIN packages pkg ON aph.package_id = pkg.id
 		JOIN vulnerability_handles vh ON aph.vulnerability_id = vh.id
+		LEFT JOIN blobs ab ON ab.id = aph.blob_id
 		WHERE pkg.ecosystem = ? COLLATE NOCASE
 		AND pkg.name = ? COLLATE NOCASE
 	`
 	pkgName := p.FullName()
 	// OS packages are stored under their bare name; the namespace is the distribution.
-	if osPackageTypes[p.Type] {
+	// A cpan namespace is the author, which the DB doesn't record.
+	if osPackageTypes[p.Type] || p.Type == "cpan" {
 		pkgName = p.Name
 	}
 	args := []any{ecosystem, pkgName}
@@ -271,55 +335,26 @@ func (s *Source) Query(ctx context.Context, p *purl.PURL) ([]vulns.Vulnerability
 		}
 	}
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	query += " ORDER BY vh.name, vh.blob_id, aph.id"
+
+	matches, err := s.matchHandles(ctx, query, args, p)
 	if err != nil {
-		return nil, fmt.Errorf("querying database: %w", err)
+		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
 
 	var results []vulns.Vulnerability
-	for rows.Next() {
-		var name string
-		var blobID int64
-		var publishedDate, modifiedDate sql.NullTime
-
-		if err := rows.Scan(&name, &blobID, &publishedDate, &modifiedDate); err != nil {
-			return nil, fmt.Errorf("scanning row: %w", err)
-		}
-
+	for _, m := range matches {
 		v := vulns.Vulnerability{
-			ID: name,
+			ID: m.name,
 		}
-		if publishedDate.Valid {
-			v.Published = publishedDate.Time
+		if m.published.Valid {
+			v.Published = m.published.Time
 		}
-		if modifiedDate.Valid {
-			v.Modified = modifiedDate.Time
+		if m.modified.Valid {
+			v.Modified = m.modified.Time
 		}
 
-		// Fetch blob for additional details
-		blob, err := s.getBlob(ctx, blobID)
-		if err == nil && blob != nil {
-			if blob.Summary != "" {
-				v.Summary = blob.Summary
-			}
-			if blob.Detail != "" {
-				v.Details = blob.Detail
-			}
-			v.Aliases = blob.Aliases
-			for _, ref := range blob.References {
-				v.References = append(v.References, vulns.Reference{
-					Type: "WEB",
-					URL:  ref.URL,
-				})
-			}
-			for _, sev := range blob.Severities {
-				v.Severity = append(v.Severity, vulns.Severity{
-					Type:  sev.Scheme,
-					Score: sev.Value,
-				})
-			}
-		}
+		s.addDetails(ctx, &v, m.blobID)
 
 		// Add affected package info
 		affected := vulns.Affected{
@@ -329,12 +364,75 @@ func (s *Source) Query(ctx context.Context, p *purl.PURL) ([]vulns.Vulnerability
 				PURL:      p.String(),
 			},
 		}
+		for _, pkg := range m.packages {
+			pkg.addTo(&affected)
+		}
 		v.Affected = append(v.Affected, affected)
 
 		results = append(results, v)
 	}
 
-	return results, rows.Err()
+	return results, nil
+}
+
+// handleMatch is one advisory with the affected-package rows linking it to the
+// queried package.
+type handleMatch struct {
+	name                string
+	blobID              int64
+	published, modified sql.NullTime
+	packages            []affectedPackage
+	affected            bool
+}
+
+// matchHandles runs query, which must be ordered by advisory name and blob, and returns the
+// advisories with at least one row affecting the PURL's version.
+func (s *Source) matchHandles(ctx context.Context, query string, args []any, p *purl.PURL) ([]*handleMatch, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("querying database: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var all []*handleMatch
+	var cur *handleMatch
+	seen := map[int64]bool{}
+	for rows.Next() {
+		var m handleMatch
+		var pkgBlobID sql.NullInt64
+		var pkgBlob sql.NullString
+		if err := rows.Scan(&m.name, &m.blobID, &m.published, &m.modified, &pkgBlobID, &pkgBlob); err != nil {
+			return nil, fmt.Errorf("scanning row: %w", err)
+		}
+		// Providers can each have a handle for the same advisory and blob.
+		if cur == nil || m.name != cur.name || m.blobID != cur.blobID {
+			cur = &m
+			all = append(all, cur)
+			clear(seen)
+		}
+		// The same blob is linked once per operating system release.
+		if pkgBlobID.Valid && seen[pkgBlobID.Int64] {
+			continue
+		}
+		seen[pkgBlobID.Int64] = true
+
+		pkg := parseAffectedPackage(pkgBlob.String)
+		cur.packages = append(cur.packages, pkg)
+		if pkg.affects(p.Version, p.Type) {
+			cur.affected = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	matched := all[:0]
+	for _, m := range all {
+		if m.affected {
+			matched = append(matched, m)
+		}
+	}
+	return matched, nil
 }
 
 // QueryBatch queries multiple packages.
@@ -380,31 +478,37 @@ func (s *Source) Get(ctx context.Context, id string) (*vulns.Vulnerability, erro
 		v.Modified = modifiedDate.Time
 	}
 
-	// Fetch blob for additional details
-	blob, err := s.getBlob(ctx, blobID)
-	if err == nil && blob != nil {
-		if blob.Summary != "" {
-			v.Summary = blob.Summary
-		}
-		if blob.Detail != "" {
-			v.Details = blob.Detail
-		}
-		v.Aliases = blob.Aliases
-		for _, ref := range blob.References {
-			v.References = append(v.References, vulns.Reference{
-				Type: "WEB",
-				URL:  ref.URL,
-			})
-		}
-		for _, sev := range blob.Severities {
-			v.Severity = append(v.Severity, vulns.Severity{
-				Type:  sev.Scheme,
-				Score: sev.Value,
-			})
-		}
-	}
+	s.addDetails(ctx, v, blobID)
 
 	return v, nil
+}
+
+// addDetails fills in the advisory's blob fields, leaving them empty when the
+// blob can't be read.
+func (s *Source) addDetails(ctx context.Context, v *vulns.Vulnerability, blobID int64) {
+	blob, err := s.getBlob(ctx, blobID)
+	if err != nil || blob == nil {
+		return
+	}
+	if blob.Summary != "" {
+		v.Summary = blob.Summary
+	}
+	if blob.Detail != "" {
+		v.Details = blob.Detail
+	}
+	v.Aliases = blob.Aliases
+	for _, ref := range blob.References {
+		v.References = append(v.References, vulns.Reference{
+			Type: "WEB",
+			URL:  ref.URL,
+		})
+	}
+	for _, sev := range blob.Severities {
+		v.Severity = append(v.Severity, vulns.Severity{
+			Type:  sev.Scheme,
+			Score: sev.Value,
+		})
+	}
 }
 
 func (s *Source) getBlob(ctx context.Context, id int64) (*vulnerabilityBlob, error) {
@@ -428,21 +532,31 @@ func purlTypeToGrypeEcosystem(purlType string) string {
 	case "pypi":
 		return "python"
 	case "gem":
-		return "ruby"
+		return "gem"
 	case "cargo":
-		return "rust"
+		return "rust-crate"
 	case "golang":
-		return "go"
+		return "go-module"
 	case "maven":
-		return "java"
+		return "java-archive"
 	case "nuget":
 		return "dotnet"
 	case "composer":
-		return "php"
+		return "php-composer"
 	case "hex":
-		return "erlang"
+		return "hex"
 	case "pub":
-		return "dart"
+		return "dart-pub"
+	case "swift":
+		return "swift"
+	case "githubactions":
+		return "github-action"
+	case "bitnami":
+		return "bitnami"
+	case "cpan":
+		return "cpan"
+	case "alpm":
+		return "alpm"
 	case "apk":
 		return "apk"
 	case "deb":
@@ -456,15 +570,9 @@ func purlTypeToGrypeEcosystem(purlType string) string {
 
 // Database types
 
-type dbListing struct {
-	Available []dbEntry `json:"available"`
-}
-
-type dbEntry struct {
-	Built    time.Time `json:"built"`
-	Version  int       `json:"version"`
-	URL      string    `json:"url"`
-	Checksum string    `json:"checksum"`
+type latestDB struct {
+	Path     string `json:"path"`
+	Checksum string `json:"checksum"`
 }
 
 type vulnerabilityBlob struct {
