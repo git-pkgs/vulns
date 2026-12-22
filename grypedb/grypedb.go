@@ -128,8 +128,8 @@ func New(dbPath string, opts ...Option) (*Source, error) {
 	return s, nil
 }
 
-// Download downloads the latest Grype database to the specified directory.
-// Returns the path to the downloaded database file.
+// Download downloads the latest Grype database to the specified directory and
+// adds the indexes that Query uses. Returns the path to the database file.
 func Download(ctx context.Context, destDir string) (string, error) {
 	return downloadFrom(ctx, nil, LatestDBURL, destDir)
 }
@@ -210,12 +210,34 @@ func downloadFrom(ctx context.Context, client *http.Client, latestURL, destDir s
 	if err := tmp.Close(); err != nil {
 		return "", fmt.Errorf("writing database: %w", err)
 	}
+	if err := addIndexes(ctx, tmp.Name()); err != nil {
+		return "", fmt.Errorf("indexing database: %w", err)
+	}
 	dbPath := filepath.Join(destDir, dbFileName)
 	if err := os.Rename(tmp.Name(), dbPath); err != nil {
 		return "", fmt.Errorf("writing database: %w", err)
 	}
 
 	return dbPath, nil
+}
+
+// addIndexes creates the indexes Query needs. The published database has none on
+// these tables, so without them every query scans both.
+func addIndexes(ctx context.Context, dbPath string) error {
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return err
+	}
+	for _, stmt := range []string{
+		"CREATE INDEX IF NOT EXISTS idx_pkg_eco_name ON packages(ecosystem COLLATE NOCASE, name COLLATE NOCASE)",
+		"CREATE INDEX IF NOT EXISTS idx_aph_package ON affected_package_handles(package_id)",
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			_ = db.Close()
+			return err
+		}
+	}
+	return db.Close()
 }
 
 func fetchLatest(ctx context.Context, client *http.Client, latestURL string) (*latestDB, error) {

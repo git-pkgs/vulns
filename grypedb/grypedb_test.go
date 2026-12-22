@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/git-pkgs/purl"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -45,6 +47,15 @@ func tarZst(t *testing.T, files map[string][]byte) []byte {
 	return buf.Bytes()
 }
 
+func fixtureDBContent(t *testing.T) []byte {
+	t.Helper()
+	content, err := os.ReadFile(newFixtureDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return content
+}
+
 // serveDB serves a latest.json and the archive it names. An empty checksum is
 // replaced by the archive's real one.
 func serveDB(t *testing.T, archive []byte, checksum string) string {
@@ -73,20 +84,95 @@ func serveDB(t *testing.T, archive []byte, checksum string) string {
 }
 
 func TestDownloadVerifiesChecksum(t *testing.T) {
-	dbContent := []byte("fake database content for checksum test")
-	latestURL := serveDB(t, tarZst(t, map[string][]byte{dbFileName: dbContent}), "")
+	latestURL := serveDB(t, tarZst(t, map[string][]byte{dbFileName: fixtureDBContent(t)}), "")
 
 	path, err := downloadFrom(context.Background(), nil, latestURL, t.TempDir())
 	if err != nil {
 		t.Fatalf("download with good checksum failed: %v", err)
 	}
+	s, err := New(path)
+	if err != nil {
+		t.Fatalf("opening the downloaded database: %v", err)
+	}
+	defer func() { _ = s.Close() }()
 
-	content, err := os.ReadFile(path)
+	got, err := s.Query(context.Background(), purl.New("gem", "", "example", "", nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(content, dbContent) {
-		t.Error("downloaded content does not match expected")
+	if len(got) != 1 || got[0].ID != "GEM-VULN" {
+		t.Errorf("Query on the downloaded database = %v, want GEM-VULN", got)
+	}
+}
+
+func TestDownloadIndexesDatabase(t *testing.T) {
+	latestURL := serveDB(t, tarZst(t, map[string][]byte{dbFileName: fixtureDBContent(t)}), "")
+	destDir := t.TempDir()
+
+	path, err := downloadFrom(context.Background(), nil, latestURL, destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// The same join and collation as in Query.
+	rows, err := db.Query(`EXPLAIN QUERY PLAN SELECT aph.id FROM affected_package_handles aph
+		JOIN packages pkg ON aph.package_id = pkg.id
+		WHERE pkg.ecosystem = 'gem' COLLATE NOCASE AND pkg.name = 'example' COLLATE NOCASE`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(detail + "\n")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"idx_pkg_eco_name (ecosystem=? AND name=?)", "idx_aph_package (package_id=?)"} {
+		if !strings.Contains(plan.String(), want) {
+			t.Errorf("query plan does not use %s:\n%s", want, plan.String())
+		}
+	}
+
+	entries, err := os.ReadDir(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("destination holds %d files, want only the database", len(entries))
+	}
+}
+
+func TestDownloadKeepsExistingDatabaseWhenIndexingFails(t *testing.T) {
+	archive := tarZst(t, map[string][]byte{dbFileName: []byte("not a SQLite database, but long enough to be read as one")})
+	latestURL := serveDB(t, archive, "")
+
+	destDir := t.TempDir()
+	existing := filepath.Join(destDir, dbFileName)
+	if err := os.WriteFile(existing, []byte("previous database"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := downloadFrom(context.Background(), nil, latestURL, destDir)
+	if err == nil || !strings.Contains(err.Error(), "indexing database") {
+		t.Fatalf("expected an indexing error, got: %v", err)
+	}
+	content, err := os.ReadFile(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "previous database" {
+		t.Errorf("existing database was replaced with %q", content)
 	}
 }
 

@@ -120,6 +120,8 @@ dbPath, err := grypedb.Download(ctx, "/path/to/cache")
 source, err := grypedb.New(dbPath)
 ```
 
+The download adds two indexes that `Query` uses, which takes a few seconds and about 200 MB. A database you pass to `New` is opened read-only and never changed, so queries on one without these indexes scan its tables.
+
 ### VulnCheck
 
 Commercial API with native PURL support. Requires authentication.
