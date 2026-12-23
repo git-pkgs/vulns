@@ -216,6 +216,7 @@ func TestQueryFiltersByVersion(t *testing.T) {
 		{"pkg:npm/ranged", "BELOW-2 EXACT " + open + " TWO-RANGES"},
 		{"pkg:npm/ranged@0.9.0", "BELOW-2 " + open},
 		{"pkg:npm/ranged@1.2.3", "BELOW-2 EXACT " + open + " TWO-RANGES"},
+		{"pkg:npm/ranged@1.2.3+build", "BELOW-2 EXACT " + open + " TWO-RANGES"},
 		{"pkg:npm/ranged@1.5.0", "BELOW-2 " + open},
 		{"pkg:npm/ranged@2.0.0", open},
 		{"pkg:npm/ranged@3.1.0", open + " TWO-RANGES"},
@@ -248,6 +249,24 @@ func TestQueryFiltersByVersion(t *testing.T) {
 			slices.Sort(ids)
 			if joined := strings.Join(ids, " "); joined != tt.want {
 				t.Errorf("got %q, want %q", joined, tt.want)
+			}
+
+			// IsVersionAffected agrees with the filter on every advisory of the package.
+			version := p.Version
+			if version == "" {
+				return
+			}
+			p.Version = ""
+			all, err := s.Query(context.Background(), p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range all {
+				pkg := v.Affected[0].Package
+				want := slices.Contains(ids, v.ID)
+				if got := v.IsVersionAffected(pkg.Ecosystem, pkg.Name, version); got != want {
+					t.Errorf("%s IsVersionAffected(%q) = %v, want %v", v.ID, version, got, want)
+				}
 			}
 		})
 	}

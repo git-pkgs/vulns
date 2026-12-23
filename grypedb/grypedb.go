@@ -21,6 +21,7 @@ import (
 
 	"github.com/git-pkgs/purl"
 	"github.com/git-pkgs/vulns"
+	"github.com/git-pkgs/vulns/internal/versioncmp"
 	"github.com/klauspost/compress/zstd"
 
 	_ "modernc.org/sqlite"
@@ -416,6 +417,7 @@ func (s *Source) matchHandles(ctx context.Context, query string, args []any, p *
 	}
 	defer func() { _ = rows.Close() }()
 
+	scheme := versioncmp.Scheme(p.Type)
 	var all []*handleMatch
 	var cur *handleMatch
 	seen := map[int64]bool{}
@@ -440,7 +442,7 @@ func (s *Source) matchHandles(ctx context.Context, query string, args []any, p *
 
 		pkg := parseAffectedPackage(pkgBlob.String)
 		cur.packages = append(cur.packages, pkg)
-		if pkg.affects(p.Version, p.Type) {
+		if pkg.affects(p.Version, scheme) {
 			cur.affected = true
 		}
 	}

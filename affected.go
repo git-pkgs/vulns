@@ -1,13 +1,14 @@
 package vulns
 
 import (
-	"github.com/git-pkgs/vers"
+	"github.com/git-pkgs/vulns/internal/versioncmp"
 )
 
 // isAffectedVersion checks if a version is affected according to the Affected entry.
 func isAffectedVersion(affected Affected, version string) bool {
+	scheme := versioncmp.Scheme(affected.Package.Ecosystem)
 	for _, v := range affected.Versions {
-		if v == version {
+		if versioncmp.Equal(version, v, scheme) {
 			return true
 		}
 	}
@@ -16,7 +17,7 @@ func isAffectedVersion(affected Affected, version string) bool {
 		if r.Type != "SEMVER" && r.Type != "ECOSYSTEM" {
 			continue
 		}
-		if versionInRange(r.Events, version) {
+		if versionInRange(r.Events, version, scheme) {
 			return true
 		}
 	}
@@ -24,18 +25,18 @@ func isAffectedVersion(affected Affected, version string) bool {
 	return false
 }
 
-func versionInRange(events []Event, version string) bool {
+func versionInRange(events []Event, version, scheme string) bool {
 	inRange := false
 	for _, e := range events {
 		if e.Introduced != "" {
-			if e.Introduced == "0" || vers.Compare(version, e.Introduced) >= 0 {
+			if e.Introduced == "0" || versioncmp.Compare(version, e.Introduced, scheme) >= 0 {
 				inRange = true
 			}
 		}
-		if e.Fixed != "" && inRange && vers.Compare(version, e.Fixed) >= 0 {
+		if e.Fixed != "" && inRange && versioncmp.Compare(version, e.Fixed, scheme) >= 0 {
 			inRange = false
 		}
-		if e.LastAffected != "" && inRange && vers.Compare(version, e.LastAffected) > 0 {
+		if e.LastAffected != "" && inRange && versioncmp.Compare(version, e.LastAffected, scheme) > 0 {
 			inRange = false
 		}
 	}
