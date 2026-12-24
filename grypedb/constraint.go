@@ -5,8 +5,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/git-pkgs/vers"
 	"github.com/git-pkgs/vulns"
+	"github.com/git-pkgs/vulns/internal/versioncmp"
 )
 
 type affectedBlob struct {
@@ -90,25 +90,7 @@ func groupMatches(group []term, version, scheme string) bool {
 }
 
 func (t term) matches(version, scheme string) bool {
-	bound := t.version
-	switch scheme {
-	case "rpm":
-		// Like grype, compare without the epoch when the package version has none.
-		if _, rest, found := strings.Cut(bound, ":"); found && !strings.Contains(version, ":") {
-			bound = rest
-		}
-	case "golang":
-		// The DB stores Go versions without the "v", and vers orders a bare
-		// version below every prefixed one.
-		version = strings.TrimPrefix(version, "v")
-		bound = strings.TrimPrefix(bound, "v")
-	case "bitnami":
-		// Like grype, compare without the revision or prerelease: a revision
-		// rebuilds the same upstream source.
-		version, _, _ = strings.Cut(version, "-")
-		bound, _, _ = strings.Cut(bound, "-")
-	}
-	c := vers.CompareWithScheme(version, bound, scheme)
+	c := versioncmp.Compare(version, t.version, scheme)
 	switch t.op {
 	case "<":
 		return c < 0
@@ -119,9 +101,9 @@ func (t term) matches(version, scheme string) bool {
 	case ">=":
 		return c >= 0
 	case "!=":
-		return c != 0
+		return !versioncmp.Equal(version, t.version, scheme)
 	default:
-		return c == 0
+		return versioncmp.Equal(version, t.version, scheme)
 	}
 }
 

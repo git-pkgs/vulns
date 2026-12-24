@@ -164,6 +164,7 @@ func (v *Vulnerability) FixedVersion(ecosystem, name string) string {
 }
 
 // IsVersionAffected checks if a specific version of a package is affected.
+// Versions are compared by the rules of the affected package's ecosystem.
 func (v *Vulnerability) IsVersionAffected(ecosystem, name, version string) bool {
 	for _, a := range v.Affected {
 		if !matchesPackage(a.Package, ecosystem, name) {

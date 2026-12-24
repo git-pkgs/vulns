@@ -137,7 +137,7 @@ func TestVersionInRangeMultiInterval(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.version, func(t *testing.T) {
-			got := versionInRange(events, tt.version)
+			got := versionInRange(events, tt.version, "npm")
 			if got != tt.want {
 				t.Errorf("versionInRange(%q) = %v, want %v", tt.version, got, tt.want)
 			}
@@ -169,7 +169,7 @@ func TestVersionInRangeMultiIntervalLastAffected(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.version, func(t *testing.T) {
-			got := versionInRange(events, tt.version)
+			got := versionInRange(events, tt.version, "npm")
 			if got != tt.want {
 				t.Errorf("versionInRange(%q) = %v, want %v", tt.version, got, tt.want)
 			}
