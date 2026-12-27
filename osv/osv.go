@@ -75,11 +75,10 @@ func (s *Source) Name() string {
 
 // Query returns vulnerabilities affecting the package identified by the PURL.
 func (s *Source) Query(ctx context.Context, p *purl.PURL) ([]vulns.Vulnerability, error) {
-	if err := checkIdentity(p); err != nil {
+	ecosystem, name, ok, err := osvPackage(p)
+	if err != nil || !ok {
 		return nil, err
 	}
-	ecosystem := purl.EcosystemToOSV(p.Type)
-	name := p.FullName()
 
 	req := queryRequest{
 		Version: p.Version,
@@ -120,30 +119,37 @@ func (s *Source) Query(ctx context.Context, p *purl.PURL) ([]vulns.Vulnerability
 	return queryResp.Vulns, nil
 }
 
-// QueryBatch queries multiple packages at once.
-// An unsupported identity rejects the batch before any request is sent.
+// QueryBatch queries multiple packages at once. A package OSV has no ecosystem
+// for gets an empty result and no query, and the results stay in the order of purls.
 func (s *Source) QueryBatch(ctx context.Context, purls []*purl.PURL) ([][]vulns.Vulnerability, error) {
 	if len(purls) == 0 {
 		return nil, nil
 	}
 
-	queries := make([]queryRequest, len(purls))
+	queries := make([]queryRequest, 0, len(purls))
+	slots := make([]int, 0, len(purls)) // slots[k] is the index in purls of queries[k]
 	for i, p := range purls {
-		if err := checkIdentity(p); err != nil {
+		ecosystem, name, ok, err := osvPackage(p)
+		if err != nil {
 			return nil, err
 		}
-		queries[i] = queryRequest{
+		if !ok {
+			continue
+		}
+		queries = append(queries, queryRequest{
 			Version: p.Version,
 			Package: packageRef{
-				Ecosystem: purl.EcosystemToOSV(p.Type),
-				Name:      p.FullName(),
+				Ecosystem: ecosystem,
+				Name:      name,
 			},
-		}
+		})
+		slots = append(slots, i)
 	}
 
 	// OSV batch API has a limit of 1000 queries per request
 	const batchSize = 1000
-	var allResults [][]vulns.Vulnerability
+	allResults := make([][]vulns.Vulnerability, len(purls))
+	next := 0
 
 	for i := 0; i < len(queries); i += batchSize {
 		end := i + batchSize
@@ -184,7 +190,10 @@ func (s *Source) QueryBatch(ctx context.Context, purls []*purl.PURL) ([][]vulns.
 		_ = resp.Body.Close()
 
 		for _, result := range batchResp.Results {
-			allResults = append(allResults, result.Vulns)
+			if next < len(slots) {
+				allResults[slots[next]] = result.Vulns
+				next++
+			}
 		}
 	}
 
@@ -200,6 +209,16 @@ func checkIdentity(p *purl.PURL) error {
 		}
 	}
 	return nil
+}
+
+// osvPackage returns the ecosystem and name to query OSV with. ok is false for a
+// package OSV has no ecosystem for, which is not queried.
+func osvPackage(p *purl.PURL) (ecosystem, name string, ok bool, err error) {
+	if err := checkIdentity(p); err != nil {
+		return "", "", false, err
+	}
+	ecosystem, name, ok = vulns.OSVPackage(p)
+	return ecosystem, name, ok, nil
 }
 
 // Get fetches a specific vulnerability by ID.

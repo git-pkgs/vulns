@@ -2,12 +2,14 @@ package osv
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -275,5 +277,130 @@ func TestSwiftRegistryIdentityRejected(t *testing.T) {
 	}
 	if len(requests) != 2 || !strings.Contains(requests[0], `"github.com/Apple/Swift-NIO"`) {
 		t.Errorf("requests = %q", requests)
+	}
+}
+
+func TestDistroPackagesUseOSVDistroEcosystem(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requests = append(requests, string(body))
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/querybatch" {
+			_, _ = w.Write([]byte(`{"results":[{}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	source := New(WithBaseURL(server.URL))
+
+	tests := []struct{ purl, ecosystem string }{
+		{"pkg:deb/debian/curl@7.88.1-10", "Debian"},
+		{"pkg:deb/ubuntu/curl@7.88.1-10", "Ubuntu"},
+		{"pkg:rpm/redhat/curl@7.76.1", "Red Hat"},
+		{"pkg:apk/wolfi/curl@8.5.0-r0", "Wolfi"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.purl, func(t *testing.T) {
+			p, err := purl.Parse(tt.purl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requests = nil
+			if _, err := source.Query(context.Background(), p); err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			if _, err := source.QueryBatch(context.Background(), []*purl.PURL{p}); err != nil {
+				t.Fatalf("QueryBatch: %v", err)
+			}
+			if len(requests) != 2 {
+				t.Fatalf("requests = %q, want 2", requests)
+			}
+			want := `"ecosystem":"` + tt.ecosystem + `"`
+			for _, body := range requests {
+				if !strings.Contains(body, want) {
+					t.Errorf("request %s does not contain %s", body, want)
+				}
+				// OSV files distribution packages under their bare name: Debian / curl, not debian/curl.
+				if !strings.Contains(body, `"name":"curl"`) {
+					t.Errorf("request %s does not name the package curl", body)
+				}
+			}
+		})
+	}
+}
+
+func TestPackagesWithoutOSVEcosystemAreNotQueried(t *testing.T) {
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		requests = append(requests, string(body))
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/querybatch" {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		var req struct {
+			Queries []struct {
+				Package struct {
+					Name string `json:"name"`
+				} `json:"package"`
+			} `json:"queries"`
+		}
+		_ = json.Unmarshal(body, &req)
+		results := make([]string, len(req.Queries))
+		for i, q := range req.Queries {
+			results[i] = `{"vulns":[{"id":"` + q.Package.Name + `"}]}`
+		}
+		_, _ = w.Write([]byte(`{"results":[` + strings.Join(results, ",") + `]}`))
+	}))
+	defer server.Close()
+	source := New(WithBaseURL(server.URL))
+
+	// OSV has no ecosystem for a gentoo, fedora or postmarketos package, or for the generic type.
+	for _, s := range []string{"pkg:deb/gentoo/curl@8.5.0", "pkg:rpm/fedora/curl@8.5.0", "pkg:apk/postmarketos/curl@8.5.0", "pkg:generic/curl@8.5.0"} {
+		p, err := purl.Parse(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := source.Query(context.Background(), p)
+		if err != nil || len(got) != 0 {
+			t.Errorf("Query(%s) = %v, %v, want an empty result", s, got, err)
+		}
+		got2, err := source.QueryBatch(context.Background(), []*purl.PURL{p})
+		if err != nil || len(got2) != 1 || len(got2[0]) != 0 {
+			t.Errorf("QueryBatch(%s) = %v, %v, want one empty slot", s, got2, err)
+		}
+	}
+	if len(requests) != 0 {
+		t.Fatalf("packages without an OSV ecosystem reached OSV: %q", requests)
+	}
+
+	var purls []*purl.PURL
+	for _, s := range []string{"pkg:deb/debian/curl@7.88.1-10", "pkg:deb/gentoo/wget@1.0", "pkg:generic/skipped@1", "pkg:pypi/requests@2.0.0", "pkg:rpm/fedora/gone@1"} {
+		p, err := purl.Parse(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		purls = append(purls, p)
+	}
+	got, err := source.QueryBatch(context.Background(), purls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, vs := range got {
+		id := ""
+		if len(vs) > 0 {
+			id = vs[0].ID
+		}
+		ids = append(ids, id)
+	}
+	if want := []string{"curl", "", "", "requests", ""}; !slices.Equal(ids, want) {
+		t.Errorf("batch results = %q, want %q: one slot per input, in input order", ids, want)
+	}
+	if len(requests) != 1 || strings.Count(requests[0], `"ecosystem"`) != 2 {
+		t.Errorf("requests = %q, want one batch with the two queryable packages", requests)
 	}
 }

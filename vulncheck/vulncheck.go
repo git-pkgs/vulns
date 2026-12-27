@@ -163,6 +163,7 @@ func (s *Source) Get(ctx context.Context, id string) (*vulns.Vulnerability, erro
 
 func convertVulnerabilities(data purlData, p *purl.PURL) []vulns.Vulnerability {
 	var result []vulns.Vulnerability
+	ecosystem, name, _ := vulns.OSVPackage(p)
 
 	for _, cve := range data.CVEs {
 		v := vulns.Vulnerability{
@@ -172,8 +173,8 @@ func convertVulnerabilities(data purlData, p *purl.PURL) []vulns.Vulnerability {
 		// Add affected package info
 		affected := vulns.Affected{
 			Package: vulns.Package{
-				Ecosystem: purl.EcosystemToOSV(p.Type),
-				Name:      p.FullName(),
+				Ecosystem: ecosystem,
+				Name:      name,
 				PURL:      p.String(),
 			},
 		}
@@ -190,8 +191,8 @@ func convertVulnerabilities(data purlData, p *purl.PURL) []vulns.Vulnerability {
 
 		affected := vulns.Affected{
 			Package: vulns.Package{
-				Ecosystem: purl.EcosystemToOSV(p.Type),
-				Name:      p.FullName(),
+				Ecosystem: ecosystem,
+				Name:      name,
 				PURL:      p.String(),
 			},
 		}

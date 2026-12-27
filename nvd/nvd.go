@@ -314,10 +314,11 @@ func convertVulnerability(nv nvdVulnerability, p *purl.PURL) vulns.Vulnerability
 
 	// Add affected package info if we have a PURL
 	if p != nil {
+		ecosystem, name, _ := vulns.OSVPackage(p)
 		affected := vulns.Affected{
 			Package: vulns.Package{
-				Ecosystem: purl.EcosystemToOSV(p.Type),
-				Name:      p.FullName(),
+				Ecosystem: ecosystem,
+				Name:      name,
 				PURL:      p.String(),
 			},
 		}

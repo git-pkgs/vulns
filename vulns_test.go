@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/git-pkgs/purl"
 )
 
 func TestVulnerabilitySeverityLevel(t *testing.T) {
@@ -247,5 +249,35 @@ func TestVulnerabilityJSONOSVExportFields(t *testing.T) {
 	r := affected["ranges"].([]any)[0].(map[string]any)
 	if r["repo"] != "https://github.com/example/repo" {
 		t.Errorf("range repo = %v, want repository URL", r["repo"])
+	}
+}
+
+func TestOSVPackage(t *testing.T) {
+	tests := []struct {
+		purl      string
+		ecosystem string
+		name      string
+		ok        bool
+	}{
+		{"pkg:deb/debian/curl@7.88.1-10", "Debian", "curl", true},
+		{"pkg:deb/ubuntu/curl@7.88.1-10", "Ubuntu", "curl", true},
+		{"pkg:rpm/redhat/curl@7.76.1", "Red Hat", "curl", true},
+		{"pkg:apk/wolfi/curl@8.5.0-r0", "Wolfi", "curl", true},
+		{"pkg:npm/%40scope/pkg@1.0.0", "npm", "@scope/pkg", true},
+		{"pkg:pypi/requests@2.0.0", "PyPI", "requests", true},
+		{"pkg:deb/gentoo/curl@8.5.0", "deb", "curl", false},
+		{"pkg:generic/curl@8.5.0", "generic", "curl", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.purl, func(t *testing.T) {
+			p, err := purl.Parse(tt.purl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ecosystem, name, ok := OSVPackage(p)
+			if ecosystem != tt.ecosystem || name != tt.name || ok != tt.ok {
+				t.Errorf("OSVPackage = %q, %q, %v, want %q, %q, %v", ecosystem, name, ok, tt.ecosystem, tt.name, tt.ok)
+			}
+		})
 	}
 }

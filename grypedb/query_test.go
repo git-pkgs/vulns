@@ -330,3 +330,31 @@ func TestOSSpecifierFromPURL(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryLabelsDistroPackagesAsOSVDoes(t *testing.T) {
+	s, err := New(newFixtureDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	for purlString, ecosystem := range map[string]string{
+		"pkg:deb/debian/openssl@3.0.11-1?distro=debian-12": "Debian",
+		"pkg:deb/ubuntu/openssl@3.0.2?distro=ubuntu-22.04": "Ubuntu",
+		"pkg:rpm/redhat/openssl@3.0.7-1?distro=rhel-9":     "Red Hat",
+	} {
+		p, err := purl.Parse(purlString)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Query(context.Background(), p)
+		if err != nil || len(got) == 0 {
+			t.Fatalf("Query(%s) = %v, %v, want a vulnerability", purlString, got, err)
+		}
+		for _, v := range got {
+			if v.Affected[0].Package.Ecosystem != ecosystem || v.Affected[0].Package.Name != "openssl" {
+				t.Errorf("%s: %s Affected = %+v, want %s / openssl", purlString, v.ID, v.Affected[0].Package, ecosystem)
+			}
+		}
+	}
+}

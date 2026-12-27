@@ -340,6 +340,7 @@ func (s *Source) Query(ctx context.Context, p *purl.PURL) ([]vulns.Vulnerability
 		pkgName = p.Name
 	}
 	args := []any{ecosystem, pkgName}
+	osvEcosystem, _, _ := vulns.OSVPackage(p)
 
 	if osPackageTypes[p.Type] {
 		if spec := osSpecifierFromPURL(p); spec != nil {
@@ -381,7 +382,7 @@ func (s *Source) Query(ctx context.Context, p *purl.PURL) ([]vulns.Vulnerability
 		// Add affected package info
 		affected := vulns.Affected{
 			Package: vulns.Package{
-				Ecosystem: purl.EcosystemToOSV(p.Type),
+				Ecosystem: osvEcosystem,
 				Name:      pkgName,
 				PURL:      p.String(),
 			},
