@@ -9,17 +9,13 @@ import "github.com/git-pkgs/purl"
 // name are still the best labels for the package, but OSV can't be queried
 // with them.
 func OSVPackage(p *purl.PURL) (ecosystem, name string, ok bool) {
-	switch p.Type {
-	case "deb", "rpm", "apk":
-		ecosystem, ok = purl.PURLToOSV(p.Type, p.Namespace)
-		if !ok {
-			ecosystem = purl.EcosystemToOSV(p.Type)
-		}
-		return ecosystem, p.Name, ok
-	}
 	ecosystem, ok = purl.PURLToOSV(p.Type, p.Namespace)
 	if !ok {
 		ecosystem = purl.EcosystemToOSV(p.Type)
+	}
+	switch p.Type {
+	case "deb", "rpm", "apk":
+		return ecosystem, p.Name, ok
 	}
 	return ecosystem, p.FullName(), ok
 }
