@@ -16,39 +16,9 @@ const (
 	semver  = "semver"
 )
 
-// osvSchemes maps lowercased OSV ecosystem names to vers schemes, for the names
-// that purl doesn't map to a PURL type.
-var osvSchemes = map[string]string{
-	"debian":          deb,
-	"raspberry pi os": deb,
-	"ubuntu":          deb,
-
-	"alpaquita":                    apk,
-	"bellsoft hardened containers": apk,
-	"chainguard":                   apk,
-	"cleanstart":                   apk,
-	"minimos":                      apk,
-	"wolfi":                        apk,
-
-	"almalinux":   rpm,
-	"azure linux": rpm,
-	"mageia":      rpm,
-	"openeuler":   rpm,
-	"opensuse":    rpm,
-	"photon os":   rpm,
-	"red hat":     rpm,
-	"rocky linux": rpm,
-	"suse":        rpm,
-}
-
-// Scheme returns the vers scheme of an OSV ecosystem name, with or without
-// a suffix such as the release in "Debian:12", or of a PURL type.
+// Scheme returns the vers scheme of an OSV ecosystem name or a PURL type.
 func Scheme(ecosystem string) string {
-	name, _, _ := strings.Cut(strings.ToLower(ecosystem), ":")
-	if s, ok := osvSchemes[name]; ok {
-		return s
-	}
-	return purl.EcosystemToPURLType(name)
+	return purl.EcosystemToPURLType(ecosystem)
 }
 
 // Compare orders a package version against a bound from an advisory.
