@@ -220,6 +220,7 @@ func TestIsVersionAffectedComparesByEcosystem(t *testing.T) {
 		{"Bitnami", from("1.0.0", "1.0.1"), "1.0.1-1", false},
 		{"Go", from("1.2.0", "1.3.0"), "v1.2.0", true},
 		{"Go", from("1.2.0", "1.3.0"), "v1.3.0", false},
+		{"rpm", listed("1:2.0-1.el9"), "2.0-1.el9", true},
 		{"npm", listed("1.2.3"), "1.2.3+build", true},
 		{"npm", listed("1.2.3"), "1.2.4", false},
 		{"NuGet", listed("main"), "master", false},

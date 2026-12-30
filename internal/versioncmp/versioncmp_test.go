@@ -72,7 +72,7 @@ func TestEqual(t *testing.T) {
 		{"bitnami", "1.2.3-7", "1.2.3", true},
 		{"swift", "1.2.3+build", "1.2.3", true},
 
-		// vers compares each of these pairs as equal.
+		// None of these versions is valid for the scheme.
 		{"nuget", "main", "master", false},
 		{"apk", "main", "master", false},
 		{"npm", "1.1.1a-r0", "1.1.1b-r0", false},
@@ -82,8 +82,8 @@ func TestEqual(t *testing.T) {
 		{"rpm", "", "", true},
 	}
 	for _, tt := range tests {
-		if got := Equal(tt.version, tt.listed, tt.scheme); got != tt.want {
-			t.Errorf("Equal(%q, %q, %q) = %v, want %v", tt.version, tt.listed, tt.scheme, got, tt.want)
+		if got := Compare(tt.version, tt.listed, tt.scheme) == 0; got != tt.want {
+			t.Errorf("Compare(%q, %q, %q) == 0 is %v, want %v", tt.version, tt.listed, tt.scheme, got, tt.want)
 		}
 	}
 }

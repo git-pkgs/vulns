@@ -101,9 +101,9 @@ func (t term) matches(version, scheme string) bool {
 	case ">=":
 		return c >= 0
 	case "!=":
-		return !versioncmp.Equal(version, t.version, scheme)
+		return c != 0
 	default:
-		return versioncmp.Equal(version, t.version, scheme)
+		return c == 0
 	}
 }
 

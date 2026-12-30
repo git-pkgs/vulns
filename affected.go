@@ -8,7 +8,7 @@ import (
 func isAffectedVersion(affected Affected, version string) bool {
 	scheme := versioncmp.Scheme(affected.Package.Ecosystem)
 	for _, v := range affected.Versions {
-		if versioncmp.Equal(version, v, scheme) {
+		if versioncmp.Compare(version, v, scheme) == 0 {
 			return true
 		}
 	}
