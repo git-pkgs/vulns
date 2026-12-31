@@ -164,6 +164,7 @@ func (v *Vulnerability) FixedVersion(ecosystem, name string) string {
 }
 
 // IsVersionAffected checks if a specific version of a package is affected.
+// Versions are compared by the rules of the affected package's ecosystem.
 func (v *Vulnerability) IsVersionAffected(ecosystem, name, version string) bool {
 	for _, a := range v.Affected {
 		if !matchesPackage(a.Package, ecosystem, name) {
@@ -176,10 +177,17 @@ func (v *Vulnerability) IsVersionAffected(ecosystem, name, version string) bool 
 	return false
 }
 
+// matchesPackage reports whether an advisory's package is the named one. The
+// ecosystem is an OSV name or a PURL type, which covers every distribution of
+// that type. A release such as the "12" in "Debian:12" only has to match when
+// both sides have one.
 func matchesPackage(pkg Package, ecosystem, name string) bool {
-	pkgEco := purl.NormalizeEcosystem(pkg.Ecosystem)
-	checkEco := purl.NormalizeEcosystem(ecosystem)
-	return pkgEco == checkEco && pkg.Name == name
+	pkgEco, pkgRelease := purl.SplitEcosystem(pkg.Ecosystem)
+	checkEco, release := purl.SplitEcosystem(ecosystem)
+	if pkg.Name != name || pkgRelease != "" && release != "" && pkgRelease != release {
+		return false
+	}
+	return checkEco == pkgEco || checkEco == purl.EcosystemToPURLType(pkg.Ecosystem)
 }
 
 // scanFloat parses a float from the beginning of a string.

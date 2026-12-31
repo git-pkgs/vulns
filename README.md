@@ -208,7 +208,7 @@ cvss, err := vulns.ParseCVSS("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N")
 
 ## Version Matching
 
-Check if a specific version is affected:
+Check if a specific version is affected. Versions are compared by the rules of the affected package's ecosystem, such as rpm epochs or Debian's `~`:
 
 ```go
 if vuln.IsVersionAffected("npm", "lodash", "4.17.20") {

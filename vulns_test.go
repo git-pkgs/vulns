@@ -156,6 +156,84 @@ func TestVulnerabilityIsVersionAffected(t *testing.T) {
 	}
 }
 
+func TestMatchesPackageOfDistribution(t *testing.T) {
+	tests := []struct {
+		packageEcosystem string
+		ecosystem        string
+		want             bool
+	}{
+		{"Debian:12", "Debian:12", true},
+		{"Debian:12", "debian:12", true},
+		{"Debian:12", "Debian", true},
+		{"Debian", "Debian:12", true},
+		{"Debian:12", "Debian:11", false},
+		{"Debian:12", "Ubuntu", false},
+		{"Debian:12", "Ubuntu:12", false},
+		// A PURL type stands for every distribution that uses it.
+		{"Debian:12", "deb", true},
+		{"Ubuntu:24.04:LTS", "deb", true},
+		{"Red Hat:enterprise_linux:9::baseos", "rpm", true},
+		{"Alpine:v3.20", "apk", true},
+		{"Debian:12", "rpm", false},
+		{"deb", "Debian:12", false},
+		{"crates.io", "cargo", true},
+		{"Maven:https://repo.example.com/maven", "maven", true},
+	}
+	for _, tt := range tests {
+		v := &Vulnerability{Affected: []Affected{{
+			Package: Package{Ecosystem: tt.packageEcosystem, Name: "p"},
+			Ranges:  []Range{{Type: "ECOSYSTEM", Events: []Event{{Introduced: "0"}, {Fixed: "2"}}}},
+		}}}
+		if got := v.IsVersionAffected(tt.ecosystem, "p", "1"); got != tt.want {
+			t.Errorf("%s: IsVersionAffected(%q) = %v, want %v", tt.packageEcosystem, tt.ecosystem, got, tt.want)
+		}
+	}
+}
+
+func TestIsVersionAffectedComparesByEcosystem(t *testing.T) {
+	below := func(fixed string) Affected {
+		return Affected{Ranges: []Range{{Type: "ECOSYSTEM", Events: []Event{{Introduced: "0"}, {Fixed: fixed}}}}}
+	}
+	upTo := func(last string) Affected {
+		return Affected{Ranges: []Range{{Type: "ECOSYSTEM", Events: []Event{{Introduced: "0"}, {LastAffected: last}}}}}
+	}
+	from := func(introduced, fixed string) Affected {
+		return Affected{Ranges: []Range{{Type: "SEMVER", Events: []Event{{Introduced: introduced}, {Fixed: fixed}}}}}
+	}
+	listed := func(versions ...string) Affected { return Affected{Versions: versions} }
+
+	tests := []struct {
+		ecosystem string
+		affected  Affected
+		version   string
+		want      bool
+	}{
+		{"rpm", below("1:2.0-1.el9"), "1:1.9-1.el9", true},
+		{"rpm", below("1:2.0-1.el9"), "1:2.0-1.el9", false},
+		{"rpm", below("1:3.0.7-25.el9"), "3.0.7-1.el9", true},
+		{"Rocky Linux:9", below("1:2.0-1.el9"), "1:1.9-1.el9", true},
+		{"apk", below("1.1.1b-r0"), "1.1.1a-r0", true},
+		{"Alpine:v3.20", below("1.1.1b-r0"), "1.1.1b-r0", false},
+		{"deb", below("1.0-1"), "1.0~rc1-1", true},
+		{"Debian:12", upTo("1.0~rc1-1"), "1.0-1", false},
+		{"Bitnami", from("1.0.0", "1.0.1"), "1.0.0-7", true},
+		{"Bitnami", from("1.0.0", "1.0.1"), "1.0.1-1", false},
+		{"Go", from("1.2.0", "1.3.0"), "v1.2.0", true},
+		{"Go", from("1.2.0", "1.3.0"), "v1.3.0", false},
+		{"rpm", listed("1:2.0-1.el9"), "2.0-1.el9", true},
+		{"npm", listed("1.2.3"), "1.2.3+build", true},
+		{"npm", listed("1.2.3"), "1.2.4", false},
+		{"NuGet", listed("main"), "master", false},
+	}
+	for _, tt := range tests {
+		tt.affected.Package = Package{Ecosystem: tt.ecosystem, Name: "p"}
+		v := Vulnerability{Affected: []Affected{tt.affected}}
+		if got := v.IsVersionAffected(tt.ecosystem, "p", tt.version); got != tt.want {
+			t.Errorf("%s %+v: IsVersionAffected(%q) = %v, want %v", tt.ecosystem, tt.affected, tt.version, got, tt.want)
+		}
+	}
+}
+
 func TestVulnerabilityCVSS(t *testing.T) {
 	vuln := Vulnerability{
 		Severity: []Severity{
