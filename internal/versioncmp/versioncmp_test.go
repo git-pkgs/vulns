@@ -58,7 +58,7 @@ func TestCompare(t *testing.T) {
 	}
 }
 
-func TestEqual(t *testing.T) {
+func TestCompareEqual(t *testing.T) {
 	tests := []struct {
 		scheme, version, listed string
 		want                    bool
